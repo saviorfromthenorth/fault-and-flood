@@ -206,15 +206,47 @@ async function loadModisFlood() {
   const time = (pick.b.match(/<Dimension>[\s\S]*?<Default>([^<]+)</) || [])[1] || 'default';
   const ext = /image\/png/.test(pick.b) ? 'png' : 'jpeg';
   const lvl = +((tms || '').match(/Level(\d+)/) || [])[1] || 9;
-  const layer = L.tileLayer(`${base}${pick.id}/default/${time}/${tms}/{z}/{y}/{x}.${ext}`, {
-    maxNativeZoom: lvl, opacity: .75, attribution: 'NASA GIBS / LANCE MODIS flood product', bounds: PH_BOUNDS });
+  // Keep only "flood" (red) pixels; drop the no-data (gray) and normal-water (cyan) classes
+  const FloodOnly = L.TileLayer.extend({
+    createTile(coords, done) {
+      const size = this.getTileSize(), canvas = document.createElement('canvas');
+      canvas.width = size.x; canvas.height = size.y;
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      const url = this.getTileUrl(coords);
+      const fallback = () => {              // pixel access blocked: show the raw tile faintly instead
+        const im = new Image();
+        im.onload = () => { ctx.globalAlpha = .25; ctx.drawImage(im, 0, 0, size.x, size.y); done(null, canvas); };
+        im.onerror = () => done(null, canvas);
+        im.src = url;
+        window.dispatchEvent(new Event('modis-fallback'));
+      };
+      const img = new Image(); img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        try {
+          ctx.drawImage(img, 0, 0, size.x, size.y);
+          const d = ctx.getImageData(0, 0, size.x, size.y), a = d.data;
+          for (let i = 0; i < a.length; i += 4) {
+            const r = a[i], g = a[i + 1], b = a[i + 2];
+            if (a[i + 3] > 0 && r > g + 60 && r > b + 60) { a[i] = 255; a[i + 1] = 30; a[i + 2] = 30; a[i + 3] = 255; }
+            else a[i + 3] = 0;
+          }
+          ctx.putImageData(d, 0, 0); done(null, canvas);
+        } catch (e) { ctx.clearRect(0, 0, size.x, size.y); fallback(); }
+      };
+      img.onerror = fallback;
+      img.src = url;
+      return canvas;
+    },
+  });
+  const layer = new FloodOnly(`${base}${pick.id}/default/${time}/${tms}/{z}/{y}/{x}.${ext}`, {
+    maxNativeZoom: lvl, opacity: .9, attribution: 'NASA GIBS / LANCE MODIS flood product', bounds: PH_BOUNDS });
   return { layer, count: 1, note: `${pick.id}, ${time}` };
 }
 
 /* ---------- UI ---------- */
 const LAYER_DEFS = [
   { key: 'faults', name: 'Active fault lines', desc: 'GEM Global Active Faults DB (static, embedded)', loader: async () => buildFaultLayer() },
-  { key: 'modis',  name: 'Satellite flood extent', desc: 'NASA MODIS 2-day flood composite (GIBS tiles)', loader: loadModisFlood },
+  { key: 'modis',  name: 'Satellite flood extent', desc: 'NASA MODIS 2-day composite; only detected flood water is drawn', loader: loadModisFlood },
   { key: 'glofas', name: 'River discharge outlook', desc: 'GloFAS 7-day forecast vs 30-day median, 36 river sites', loader: loadGlofas },
   { key: 'eonet',  name: 'Reported floods (NASA EONET)', desc: 'Events in the last 90 days', loader: loadEonet },
   { key: 'gdacs',  name: 'Flood alerts (GDACS)', desc: 'UN/EC alerts in the last 90 days', loader: loadGdacs },
@@ -256,6 +288,11 @@ function App() {
     setStamp(new Date()); setBusy(false);
     // keep faults on top of rasters
     layers.current.faults && layers.current.faults.eachLayer(l => l.bringToFront && l.bringToFront());
+  }, []);
+
+  useEffect(() => {
+    const h = () => setSt(s => ({ ...s, modis: { ...(s.modis || {}), note: 'pixel filter blocked, showing faint raw tiles' } }));
+    window.addEventListener('modis-fallback', h); return () => window.removeEventListener('modis-fallback', h);
   }, []);
 
   useEffect(() => { loadAll(); const t = setInterval(loadAll, REFRESH_MS); return () => clearInterval(t); }, [loadAll]);
@@ -301,7 +338,7 @@ function App() {
         <div className="leg"><span className="ci" style={{ background: '#9ecae1', borderColor: '#fff' }} />River flow normal</div>
         <div className="leg"><span className="ci" style={{ background: '#2b8cff', borderColor: '#fff' }} />Elevated (peak ≥ 1.5× median)</div>
         <div className="leg"><span className="ci" style={{ background: '#08306b', borderColor: '#fff' }} />High (peak ≥ 3× median)</div>
-        <div className="leg"><span className="sw" style={{ borderColor: '#ff5a5a', borderTopWidth: 8, width: 26, opacity: .8 }} />MODIS-detected flood water (tiles)</div>
+        <div className="leg"><span className="sw" style={{ borderColor: '#ff1e1e', borderTopWidth: 8, width: 26 }} />MODIS-detected flood water (red). No red can also mean cloud cover, not dry land</div>
 
         <p className="note">
           Not for operational or evacuation use. For official hazard and warning info see
